@@ -299,6 +299,247 @@ func TestTrustedReferer(t *testing.T) {
 	}
 }
 
+// TestTrustedOrigin verifies that Origin headers matched against TrustedOrigins
+// enforce the expected request scheme (preventing cleartext HTTP origins from
+// bypassing CSRF checks on TLS requests, CVE-2025-47909).
+func TestTrustedOrigin(t *testing.T) {
+	tests := []struct {
+		name           string
+		useTLS         bool
+		trustedOrigins []string
+		origin         string
+		wantOK         bool
+	}{
+		{
+			name:           "TLS with trusted HTTPS origin passes",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "https://example.net",
+			wantOK:         true,
+		},
+		{
+			name:           "TLS with trusted HTTPS origin and port passes",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net:8443"},
+			origin:         "https://example.net:8443",
+			wantOK:         true,
+		},
+		{
+			name:           "TLS with trusted host over HTTP origin rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "http://example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with trusted host over uppercase HTTP origin rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "HTTP://example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with trusted host and port over HTTP origin rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net:8443"},
+			origin:         "http://example.net:8443",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with same host in TrustedOrigins over HTTP origin rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"www.gorillatoolkit.org"},
+			origin:         "http://www.gorillatoolkit.org",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with trusted host over non-HTTP scheme rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "ftp://example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with trusted host and empty scheme rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "//example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with empty trusted origin and empty host rejected",
+			useTLS:         true,
+			trustedOrigins: []string{""},
+			origin:         "https://",
+			wantOK:         false,
+		},
+		{
+			name:           "TLS with untrusted HTTPS origin rejected",
+			useTLS:         true,
+			trustedOrigins: []string{"example.net"},
+			origin:         "https://untrusted.net",
+			wantOK:         false,
+		},
+		{
+			name:           "plaintext with trusted HTTP origin passes",
+			useTLS:         false,
+			trustedOrigins: []string{"example.net"},
+			origin:         "http://example.net",
+			wantOK:         true,
+		},
+		{
+			name:           "plaintext with trusted host over HTTPS origin rejected",
+			useTLS:         false,
+			trustedOrigins: []string{"example.net"},
+			origin:         "https://example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "plaintext with trusted host over non-HTTP scheme rejected",
+			useTLS:         false,
+			trustedOrigins: []string{"example.net"},
+			origin:         "ftp://example.net",
+			wantOK:         false,
+		},
+		{
+			name:           "plaintext with untrusted HTTP origin rejected",
+			useTLS:         false,
+			trustedOrigins: []string{"example.net"},
+			origin:         "http://untrusted.net",
+			wantOK:         false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var failureReason error
+			s := http.NewServeMux()
+			var token string
+			s.Handle("/", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				token = Token(r)
+			}))
+
+			p := Protect(
+				testKey,
+				TrustedOrigins(tt.trustedOrigins),
+				ErrorHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					failureReason = FailureReason(r)
+					unauthorizedHandler(w, r)
+				})),
+			)(s)
+
+			// Obtain a CSRF cookie via a GET request.
+			r := createRequest("GET", "/", tt.useTLS)
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, r)
+
+			// POST the token back with the test Origin header.
+			r = createRequest("POST", "/", tt.useTLS)
+			setCookie(rr, r)
+			r.Header.Set("X-CSRF-Token", token)
+			r.Header.Set("Origin", tt.origin)
+
+			rr = httptest.NewRecorder()
+			p.ServeHTTP(rr, r)
+
+			if tt.wantOK {
+				if rr.Code != http.StatusOK {
+					t.Fatalf("middleware failed to pass to the next handler: got %v want %v (reason: %v)",
+						rr.Code, http.StatusOK, failureReason)
+				}
+			} else {
+				if rr.Code != http.StatusForbidden {
+					t.Fatalf("middleware failed to reject Origin %q: got %v want %v",
+						tt.origin, rr.Code, http.StatusForbidden)
+				}
+				if failureReason != ErrBadOrigin {
+					t.Fatalf("unexpected failure reason for Origin %q: got %v want %v",
+						tt.origin, failureReason, ErrBadOrigin)
+				}
+			}
+		})
+	}
+}
+
+// TestTrustedRefererScheme verifies that TLS requests without an Origin header
+// reject non-HTTPS Referer schemes even when the host is in TrustedOrigins.
+func TestTrustedRefererScheme(t *testing.T) {
+	tests := []struct {
+		name    string
+		referer string
+		wantOK  bool
+	}{
+		{
+			name:    "HTTPS trusted referer passes",
+			referer: "https://golang.org/",
+			wantOK:  true,
+		},
+		{
+			name:    "HTTP trusted referer rejected",
+			referer: "http://golang.org/",
+			wantOK:  false,
+		},
+		{
+			name:    "non-HTTPS scheme trusted referer rejected",
+			referer: "ftp://golang.org/",
+			wantOK:  false,
+		},
+		{
+			name:    "scheme-relative trusted referer rejected",
+			referer: "//golang.org/",
+			wantOK:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var failureReason error
+			s := http.NewServeMux()
+			var token string
+			s.Handle("/", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				token = Token(r)
+			}))
+
+			p := Protect(
+				testKey,
+				TrustedOrigins([]string{"golang.org"}),
+				ErrorHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					failureReason = FailureReason(r)
+					unauthorizedHandler(w, r)
+				})),
+			)(s)
+
+			r := createRequest("GET", "/", true)
+			rr := httptest.NewRecorder()
+			p.ServeHTTP(rr, r)
+
+			r = createRequest("POST", "/", true)
+			setCookie(rr, r)
+			r.Header.Set("X-CSRF-Token", token)
+			r.Header.Set("Referer", tt.referer)
+
+			rr = httptest.NewRecorder()
+			p.ServeHTTP(rr, r)
+
+			if tt.wantOK {
+				if rr.Code != http.StatusOK {
+					t.Fatalf("middleware failed to pass to the next handler: got %v want %v (reason: %v)",
+						rr.Code, http.StatusOK, failureReason)
+				}
+			} else {
+				if rr.Code != http.StatusForbidden {
+					t.Fatalf("middleware failed to reject Referer %q: got %v want %v",
+						tt.referer, rr.Code, http.StatusForbidden)
+				}
+				if failureReason != ErrBadReferer {
+					t.Fatalf("unexpected failure reason for Referer %q: got %v want %v",
+						tt.referer, failureReason, ErrBadReferer)
+				}
+			}
+		})
+	}
+}
+
 // Requests with a valid Referer should pass.
 func TestWithReferer(t *testing.T) {
 	s := http.NewServeMux()

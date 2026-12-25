@@ -285,7 +285,10 @@ func (cs *csrf) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				cs.opts.ErrorHandler.ServeHTTP(w, r)
 				return
 			}
-			if !sameOrigin(&requestURL, parsedOrigin) && !slices.Contains(cs.opts.TrustedOrigins, parsedOrigin.Host) {
+			isTrustedOrigin := parsedOrigin.Scheme == requestURL.Scheme &&
+				parsedOrigin.Host != "" &&
+				slices.Contains(cs.opts.TrustedOrigins, parsedOrigin.Host)
+			if !sameOrigin(&requestURL, parsedOrigin) && !isTrustedOrigin {
 				r = envError(r, ErrBadOrigin)
 				cs.opts.ErrorHandler.ServeHTTP(w, r)
 				return
@@ -308,8 +311,9 @@ func (cs *csrf) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			// disallow cleartext HTTP referers when serving via TLS
-			if referer.Scheme == "http" {
+			// disallow non-HTTPS referers when serving via TLS (while still
+			// allowing relative path-only referers with no scheme or host)
+			if (referer.Scheme != "" || referer.Host != "") && referer.Scheme != "https" {
 				r = envError(r, ErrBadReferer)
 				cs.opts.ErrorHandler.ServeHTTP(w, r)
 				return
